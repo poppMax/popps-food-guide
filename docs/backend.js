@@ -15,6 +15,10 @@
  const baseUrl=()=>new URL('./',window.location.href).href;
  const check=r=>{if(r.error)throw Error(r.error.message||'Anfrage fehlgeschlagen.');return r.data};
  const sum=rv=>(rv.rating||[]).reduce((a,b)=>a+Number(b||0),0);
+ const isLegacy=rv=>Array.isArray(rv?.rating)&&rv.rating.length===5;
+ const isCurrent=rv=>Array.isArray(rv?.rating)&&rv.rating.length===8;
+ // Keep the original values and scale only the comparable overall score.
+ const comparableScore=rv=>rv.scored?(isLegacy(rv)?sum(rv)*.4:isCurrent(rv)?sum(rv):null):null;
  const rpc=async(name,args={})=>check(await client.rpc(name,args));
  const table=async(name,fields,order)=>{const all=[];for(let i=0;;i+=500){let q=client.from(name).select(fields).order(order||'id',{ascending:true}).range(i,i+499);const rows=check(await q);all.push(...rows);if(rows.length<500)return all}};
  async function signLinks(bucket,keys,map){
@@ -45,12 +49,14 @@
     const author=members.get(r.user_id);
     return {...r.data,photos:r.data.photos||[],displayName:author?.display_name||'Mitglied',avatarKey:author?.avatar_key||null,mine:r.user_id===uid,updatedAt:r.updated_at};
    }).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
-   const rated=revs.filter(r=>r.scored),prices=revs.filter(r=>r.price).map(r=>r.price),avg=fn=>rated.length?Math.round(rated.reduce((n,r)=>n+fn(r),0)/rated.length*10)/10:null;
+   const rated=revs.filter(r=>comparableScore(r)!==null),current=rated.filter(isCurrent),prices=revs.filter(r=>r.price).map(r=>r.price);
+   const avg=(items,fn)=>items.length?Math.round(items.reduce((n,r)=>n+fn(r),0)/items.length*10)/10:null;
    return {...row.data,id:row.id,createdBy:user?.display_name||'Mitglied',canEdit:row.creator_id===uid,
     canDelete:row.creator_id===uid&&!revs.some(r=>!r.mine),updatedAt:[row.updated_at,...revs.map(r=>r.updatedAt)].sort().at(-1),
     favorite:favs.has(row.id),photos:[...new Set(revs.flatMap(r=>r.photos))],
     visit:revs.map(r=>r.visit).filter(Boolean).sort().at(-1)||'',price:prices.length?Math.round(prices.reduce((a,b)=>a+b,0)/prices.length):0,
-    scored:rated.length>0,average:avg(sum),rating:[0,1,2,3,4].map(i=>avg(r=>Number(r.rating[i]||0))||0),
+    scored:rated.length>0,average:avg(rated,comparableScore),rating:Array.from({length:8},(_,i)=>avg(current,r=>Number(r.rating[i]))),
+    currentRatingCount:current.length,legacyRatingCount:rated.length-current.length,
     reviewCount:revs.length,ratingCount:rated.length,reviews:revs,mine:revs.find(r=>r.mine)||null};
   });
  }
@@ -122,7 +128,7 @@
   if(old&&old!==path)await remove('profile-photos',[old]);
   return profile();
  }
- window.Popps={ready,client,baseUrl,profile,api,rpc,aggregate,saveProfile,
+ window.Popps={ready,client,baseUrl,profile,api,rpc,aggregate,saveProfile,isLegacy,comparableScore,
   members:()=>table('profiles','id,display_name,avatar_key,role,active,created_at','id'),
   photoUrl:key=>photoLinks.get(key)||'assets/icon.svg',
   avatarUrl:key=>avatarLinks.get(key)||'assets/icon.svg',
