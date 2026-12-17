@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import fs from 'node:fs';
+const raw=fs.readFileSync(new URL('../docs/backend.js',import.meta.url),'utf8');
+const run=config=>{
+ let initialized=0;
+ const sandbox={window:{POPPS_CONFIG:config,location:{hash:''},supabase:{createClient(){initialized++;return {}}}},atob,Map,Set,console};
+ vm.runInNewContext(raw,sandbox);
+ return {popps:sandbox.window.Popps,initialized};
+};
+assert.equal(run({}).initialized,0);
+assert.equal(run({supabaseUrl:'https://test.supabase.co',supabasePublishableKey:'sb_secret_secret'}).initialized,0);
+const b64=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
+assert.equal(run({supabaseUrl:'https://test.supabase.co',supabasePublishableKey:'x.'+b64({role:'service_role'})+'.x'}).initialized,0);
+const {popps,initialized}=run({supabaseUrl:'https://test.supabase.co',supabasePublishableKey:'sb_publishable_testkey12345'});assert.equal(initialized,1);
+const time='2026-12-16T18:00:00Z';
+const rs=[{id:'r',creator_id:'u1',data:{name:'Beispiel',cuisine:'Italienisch',address:'Jena',lat:50,lng:11},updated_at:time}];
+const users=[{id:'u1',display_name:'Anna',avatar_key:null},{id:'u2',display_name:'Ben',avatar_key:null},{id:'u3',display_name:'Chris',avatar_key:null}];
+const revs=[{restaurant_id:'r',user_id:'u1',updated_at:time,data:{rating:[38,18,14,13,9],scored:true,photos:['u1/a'],visit:'2026-12-16',price:2}},{restaurant_id:'r',user_id:'u2',updated_at:time,data:{rating:[30,15,12,10,8],scored:true,photos:['u2/a'],visit:'2026-12-16',price:3}},{restaurant_id:'r',user_id:'u3',updated_at:time,data:{rating:[0,0,0,0,0],scored:false,photos:[],visit:'',price:0}}];
+const a=popps.aggregate(rs,revs,[{restaurant_id:'r'}],users,'u1')[0], b=popps.aggregate(rs,revs,[],users,'u2')[0];
+assert.equal(a.average,83.5);assert.equal(a.ratingCount,2);assert.equal(a.reviewCount,3);
+assert.equal(a.mine.displayName,'Anna');assert.equal(b.mine.displayName,'Ben');assert.equal(a.canEdit,true);assert.equal(b.canEdit,false);assert.equal(a.canDelete,false);assert.equal(a.favorite,true);assert.equal(b.favorite,false);assert.equal(a.photos.length,2);
+assert.equal(popps.aggregate(rs,[],[],users,'u1')[0].average,null);
+const sql=fs.readFileSync(new URL('../supabase/setup.sql',import.meta.url),'utf8');
+for(const t of ['profiles','invites','restaurants','reviews','favorites'])assert(sql.includes('alter table public.'+t+' enable row level security'));
+assert(sql.includes('primary key(restaurant_id,user_id)'));assert(sql.includes('after insert on auth.users'));assert(sql.includes('and claimed_at is null and revoked_at is null and expires_at>now()'));
+assert(sql.includes('from public,anon,authenticated'));assert(sql.includes("('restaurant-photos','restaurant-photos',false"));assert(sql.includes("('profile-photos','profile-photos',false"));
+console.log('PASS client aggregation (3 identities), roles/visibility flags, public-key validation, SQL security structure.');

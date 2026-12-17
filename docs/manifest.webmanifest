@@ -1,0 +1,6 @@
+{
+ "name":"The Popps Food Guide","short_name":"Food Guide",
+ "id":"./","start_url":"./","scope":"./","display":"standalone",
+ "background_color":"#f4f1e8","theme_color":"#26322a",
+ "icons":[{"src":"assets/icon.png","sizes":"512x512","type":"image/png","purpose":"any"}]
+}
