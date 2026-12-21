@@ -50,6 +50,7 @@
 .invitation-info{padding:9px 0;border-bottom:1px solid var(--line);line-height:1.5}.invitation-info p{word-break:break-word}
 .review-author{display:flex;gap:8px;align-items:center}.review-author img{width:31px;height:31px;border-radius:50%;object-fit:cover}
 @media(max-width:850px){.auth-panel{padding:24px}.auth-panel h1{font-size:29px}}
+img[data-photo-pending]{object-fit:contain!important;background:#f1e7e5}
 </style>
 </head>
 <body>
@@ -97,7 +98,7 @@
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="./config.js"></script>
 <script src="./photo-config.js?v=pi1"></script>
-<script src="./backend.js?v=pi1"></script>
+<script src="./backend.js?v=pi2"></script>
 <script>
 const $=id=>document.getElementById(id);
 const paths={list:'<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="4" cy="6" r="0.5"/>',map:'<path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15M15 6v15"/>',heart:'<path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.8-7.5 1-1.1a5.5 5.5 0 0 0 0-7.8z"/>',plus:'<path d="M12 5v14M5 12h14"/>',search:'<circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4 4"/>',plate:'<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5.5"/>',star:'<path d="m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.3-5.7-3-5.7 3 1.1-6.3-4.6-4.5 6.4-.9z"/>',fork:'<path d="M5 3v7c0 3 6 3 6 0V3M8 3v18M19 3c-3 3-4 7-4 10h4v8M19 3v10"/>',x:'<path d="m6 6 12 12M18 6 6 18"/>',camera:'<rect x="3" y="6" width="18" height="14" rx="3"/><path d="m8 6 2-3h4l2 3"/><circle cx="12" cy="13" r="3"/>',pin:'<path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0z"/><circle cx="12" cy="10" r="2.5"/>',target:'<circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',minus:'<path d="M5 12h14"/>',edit:'<path d="m14 5 5 5M4 20l5-1 11-11-5-5L4 14z"/>'};
@@ -111,7 +112,55 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const score=r=>r.scored?(r.average??Popps.comparableScore(r)):null;
 const scoreText=n=>n===null?'—':Number(n).toLocaleString('de-DE',{maximumFractionDigits:1});
 const dateFmt=s=>s?new Date(s+'T12:00:00').toLocaleDateString('de-DE'):'';
-const photoUrl=k=>Popps.photoUrl(k);
+const PHOTO_PLACEHOLDER='assets/icon.svg?v=pilzi';
+const watchedPhotos=new WeakMap();
+function photoMarkup(key,{kind='restaurant-photos',preview=true,alt='',className='',id=''}={}){
+ return '<img'+(id?' id="'+esc(id)+'"':'')+(className?' class="'+esc(className)+'"':'')+' src="'+PHOTO_PLACEHOLDER+'" alt="'+esc(alt)+'" decoding="async"'+(key?' data-photo-key="'+esc(key)+'" data-photo-kind="'+kind+'" data-photo-preview="'+(preview?'1':'0')+'" data-photo-pending="1"':'')+'>';
+}
+function cancelLazyPhoto(img){
+ if(!img)return;watchedPhotos.delete(img);photoObserver?.unobserve(img);
+ delete img.dataset.photoKey;delete img.dataset.photoKind;delete img.dataset.photoPreview;delete img.dataset.photoPending;
+}
+function setLazyPhoto(img,key,kind='restaurant-photos',preview=true){
+ if(!img)return;cancelLazyPhoto(img);img.src=PHOTO_PLACEHOLDER;
+ if(!key)return;
+ img.dataset.photoKey=key;img.dataset.photoKind=kind;img.dataset.photoPreview=preview?'1':'0';img.dataset.photoPending='1';
+ img.decoding='async';watchPhoto(img);
+}
+async function loadPhoto(img,token){
+ if(!img.isConnected||watchedPhotos.get(img)!==token)return;
+ try{
+  const url=await Popps.getImage(token.kind,token.key,token.preview);
+  if(!img.isConnected||watchedPhotos.get(img)!==token)return;
+  if(url){img.src=url;delete img.dataset.photoPending;img.onerror=()=>{if(watchedPhotos.get(img)===token){img.onerror=null;img.src=PHOTO_PLACEHOLDER;img.dataset.photoPending='1'}}}
+ }catch{} // Unavailable photo must not prevent use of the restaurant guide.
+}
+const photoObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
+ for(const entry of entries){
+  if(!entry.isIntersecting)continue;
+  const img=entry.target,token=watchedPhotos.get(img);photoObserver.unobserve(img);
+  if(token)loadPhoto(img,token);
+ }
+},{rootMargin:'180px 100px'}):null;
+function watchPhoto(img){
+ if(!img.dataset.photoKey||watchedPhotos.has(img))return;
+ const token={key:img.dataset.photoKey,kind:img.dataset.photoKind,preview:img.dataset.photoPreview==='1'};
+ watchedPhotos.set(img,token);
+ if(photoObserver)photoObserver.observe(img);else loadPhoto(img,token);
+}
+function visitPhotos(node,fn){
+ if(node.nodeType!==1)return;
+ if(node.matches('img[data-photo-key]'))fn(node);
+ for(const img of node.querySelectorAll('img[data-photo-key]'))fn(img);
+}
+const photoMutation=new MutationObserver(changes=>{
+ for(const change of changes)for(const node of change.removedNodes)visitPhotos(node,img=>{if(!img.isConnected){photoObserver?.unobserve(img);watchedPhotos.delete(img)}});
+ for(const change of changes)for(const node of change.addedNodes)visitPhotos(node,watchPhoto);
+});
+photoMutation.observe(document.body,{childList:true,subtree:true});
+function clearVisiblePhotos(){
+ for(const img of document.querySelectorAll('img[data-photo-key]')){cancelLazyPhoto(img);img.src=PHOTO_PLACEHOLDER}
+}
 const located=r=>Number.isFinite(r.lat)&&Number.isFinite(r.lng);
 let editorLegacy=null,selectedGroupIds=[];
 let records=[],myName='',view='list',selectedId=null,editId=null,editMode='add',detailId=null,editPoint=null,existingPhotos=[],newPhotos=[],saving=false,loaded=false,error='',mainMap,editMap,toastTimer,filter='all',query='',sort='recent';
@@ -120,7 +169,7 @@ async function api(url,options){return Popps.api(url,options)}
 async function load(){try{const result=await api('/api/restaurants');records=result.restaurants;myName=result.user.name;$('accountName').textContent=myName;$('mobileAccount').textContent=myName;error=''}catch(e){error=e.message}loaded=true;render()}
 function nav(){const tabs=[['list','Restaurants','list'],['map','Karte','map'],['favorites','Favoriten','heart']];$('desktopNav').innerHTML=tabs.map(([v,t,i])=>'<button data-view="'+v+'" class="'+(view===v?'active':'')+'">'+icon(i)+t+'</button>').join('');$('mobileNav').innerHTML=tabs.slice(0,2).map(([v,t,i])=>'<button data-view="'+v+'" class="'+(view===v?'active':'')+'">'+icon(i,23)+'<span>'+t+'</span></button>').join('')+'<button class="plus" data-action="add" aria-label="Restaurant hinzufügen">'+icon('plus',28)+'</button>'+tabs.slice(2).map(([v,t,i])=>'<button data-view="'+v+'" class="'+(view===v?'active':'')+'">'+icon(i,23)+'<span>'+t+'</span></button>').join('')}
 function filtered(){let a=records.filter(r=>(view!=='favorites'||r.favorite)&&(filter==='all'||r.cuisine===filter)&&(!query||[r.name,r.cuisine,r.address,...(r.reviews||[]).flatMap(rv=>[rv.dish,rv.notes,rv.displayName])].join(' ').toLocaleLowerCase('de').includes(query.toLocaleLowerCase('de'))));const cmp=(x,y)=>x.localeCompare(y,'de');if(sort==='score')a.sort((x,y)=>(score(y)??-1)-(score(x)??-1)||cmp(x.name,y.name));else if(sort==='myScore')a.sort((x,y)=>(y.mine?score(y.mine)??-1:-1)-(x.mine?score(x.mine)??-1:-1)||cmp(x.name,y.name));else if(sort==='cuisine')a.sort((x,y)=>cmp(x.cuisine,y.cuisine)||cmp(x.name,y.name));else if(sort==='name')a.sort((x,y)=>cmp(x.name,y.name));else if(sort==='date')a.sort((x,y)=>String(y.visit).localeCompare(String(x.visit)));else if(sort==='price')a.sort((x,y)=>(x.price||5)-(y.price||5));else a.sort((x,y)=>String(y.updatedAt).localeCompare(String(x.updatedAt)));return a}
-function card(r){return '<article class="restaurant-card" data-detail="'+esc(r.id)+'" tabindex="0" role="button" aria-label="'+esc(r.name)+' öffnen"><div class="cover">'+(r.photos?.length?'<img loading="lazy" src="'+esc(photoUrl(r.photos[0]))+'" alt="'+esc(r.name)+'">':icon('fork',58))+'</div><button class="heart '+(r.favorite?'selected':'')+'" data-favorite="'+esc(r.id)+'" aria-label="'+(r.favorite?'Favorit entfernen':'Als Favorit markieren')+'">'+icon('heart',20,r.favorite)+'</button><div class="card-info"><div class="card-kicker">'+esc(r.cuisine)+(r.price?' · '+'€'.repeat(r.price):'')+'</div><h3>'+esc(r.name)+'</h3><p class="card-address">'+esc(r.address||'Kein Standort')+'</p><div class="card-bottom"><span class="score">'+(score(r)===null?'Unbewertet':'<strong>'+scoreText(score(r))+'</strong>/40')+'</span><span>'+r.ratingCount+' '+(r.ratingCount===1?'Bewertung':'Bewertungen')+'</span></div><span class="mini-score">'+(r.mine&&r.mine.scored?'Deine Bewertung: '+scoreText(originalScore(r.mine))+(legacy(r.mine)?'/100 (bisher)':'/40'):'Noch keine eigene Bewertung')+'</span></div></article>'}
+function card(r){return '<article class="restaurant-card" data-detail="'+esc(r.id)+'" tabindex="0" role="button" aria-label="'+esc(r.name)+' öffnen"><div class="cover">'+(r.photos?.length?photoMarkup(r.photos[0],{alt:r.name}):icon('fork',58))+'</div><button class="heart '+(r.favorite?'selected':'')+'" data-favorite="'+esc(r.id)+'" aria-label="'+(r.favorite?'Favorit entfernen':'Als Favorit markieren')+'">'+icon('heart',20,r.favorite)+'</button><div class="card-info"><div class="card-kicker">'+esc(r.cuisine)+(r.price?' · '+'€'.repeat(r.price):'')+'</div><h3>'+esc(r.name)+'</h3><p class="card-address">'+esc(r.address||'Kein Standort')+'</p><div class="card-bottom"><span class="score">'+(score(r)===null?'Unbewertet':'<strong>'+scoreText(score(r))+'</strong>/40')+'</span><span>'+r.ratingCount+' '+(r.ratingCount===1?'Bewertung':'Bewertungen')+'</span></div><span class="mini-score">'+(r.mine&&r.mine.scored?'Deine Bewertung: '+scoreText(originalScore(r.mine))+(legacy(r.mine)?'/100 (bisher)':'/40'):'Noch keine eigene Bewertung')+'</span></div></article>'}
 function empty(title,desc,action){return '<div class="empty"><div class="empty-icon">'+icon(view==='favorites'?'heart':'fork',36)+'</div><h2>'+esc(title)+'</h2><p>'+esc(desc)+'</p>'+(action?'<button class="primary" data-action="'+action+'">'+(action==='add'?icon('plus',19)+' Restaurant hinzufügen':'Filter zurücksetzen')+'</button>':'')+'</div>'}
 function render(){
  nav();$('pageTitle').textContent=view==='map'?'Restaurantkarte':view==='favorites'?'Favoriten':'Restaurants';
@@ -142,7 +191,7 @@ function render(){
 function changeView(v){view=v;selectedId=null;selectedGroupIds=[];if(mainMap&&v==='map')mainMap.initialized=false;render();window.scrollTo(0,0)}
 function renderMapSelected(){
  const results=filtered(),node=$('mapSelected'),r=results.find(x=>x.id===selectedId&&located(x));
- if(r){node.className='map-selected';node.innerHTML=(r.photos?.length?'<img src="'+esc(photoUrl(r.photos[0]))+'" alt="">':'')+'<div><h3>'+esc(r.name)+'</h3><p>'+esc(r.cuisine)+'</p><p>'+esc(r.address)+'</p></div><button class="secondary" data-detail="'+esc(r.id)+'">Öffnen</button>';return}
+ if(r){node.className='map-selected';node.innerHTML=(r.photos?.length?photoMarkup(r.photos[0]):'')+'<div><h3>'+esc(r.name)+'</h3><p>'+esc(r.cuisine)+'</p><p>'+esc(r.address)+'</p></div><button class="secondary" data-detail="'+esc(r.id)+'">Öffnen</button>';return}
  const ids=new Set(selectedGroupIds),group=results.filter(x=>ids.has(x.id)&&located(x)); 
  if(group.length){node.className='map-group';node.innerHTML='<h3>'+group.length+' '+(group.length===1?'Restaurant':'Restaurants')+' in der ausgewählten Gruppe</h3><div class="map-group-list">'+group.map(item=>'<button type="button" class="map-group-item" data-detail="'+esc(item.id)+'"><span><strong>'+esc(item.name)+'</strong><small>'+esc(item.cuisine)+(item.address?' · '+esc(item.address):'')+'</small></span>'+icon('pin',18)+'</button>').join('')+'</div>';return}
  node.className='hidden';node.innerHTML='';
@@ -248,7 +297,7 @@ function updateRating(){
  if(keeping){$('scored').checked=true;$('ratingTotal').innerHTML=scoreText(originalScore(editorLegacy))+'<small>/100</small>'}
  else $('ratingTotal').innerHTML=sum+'<small>/40</small>';
 }
-function renderPhotos(){$('photoGrid').innerHTML=existingPhotos.map((p,i)=>'<div class="photo-thumb"><img src="'+esc(photoUrl(p))+'" alt="Restaurantfoto"><button type="button" data-remove-existing="'+i+'" class="remove-photo" aria-label="Foto entfernen">'+icon('x',15)+'</button></div>').join('')+newPhotos.map((p,i)=>'<div class="photo-thumb"><img src="'+p.url+'" alt="Neues Foto"><button type="button" data-remove-new="'+i+'" class="remove-photo" aria-label="Foto entfernen">'+icon('x',15)+'</button></div>').join('')+(existingPhotos.length+newPhotos.length<12?'<label class="upload">'+icon('camera',25)+'<span>Fotos wählen</span><input id="photoInput" type="file" accept="image/*" multiple></label>':'');const input=$('photoInput');if(input)input.onchange=async()=>{input.disabled=true;const files=[...input.files].slice(0,12-existingPhotos.length-newPhotos.length);for(const original of files){try{let file=await resizeImage(original);if(file.size>6*1024*1024)throw Error('Bild ist zu groß.');newPhotos.push({file,url:URL.createObjectURL(file)})}catch(e){toast(e.message||'Bild konnte nicht geladen werden.')}}renderPhotos()}}
+function renderPhotos(){$('photoGrid').innerHTML=existingPhotos.map((p,i)=>'<div class="photo-thumb">'+photoMarkup(p,{alt:'Restaurantfoto'})+'<button type="button" data-remove-existing="'+i+'" class="remove-photo" aria-label="Foto entfernen">'+icon('x',15)+'</button></div>').join('')+newPhotos.map((p,i)=>'<div class="photo-thumb"><img src="'+p.url+'" alt="Neues Foto"><button type="button" data-remove-new="'+i+'" class="remove-photo" aria-label="Foto entfernen">'+icon('x',15)+'</button></div>').join('')+(existingPhotos.length+newPhotos.length<12?'<label class="upload">'+icon('camera',25)+'<span>Fotos wählen</span><input id="photoInput" type="file" accept="image/*" multiple></label>':'');const input=$('photoInput');if(input)input.onchange=async()=>{input.disabled=true;const files=[...input.files].slice(0,12-existingPhotos.length-newPhotos.length);for(const original of files){try{let file=await resizeImage(original);if(file.size>6*1024*1024)throw Error('Bild ist zu groß.');newPhotos.push({file,url:URL.createObjectURL(file)})}catch(e){toast(e.message||'Bild konnte nicht geladen werden.')}}renderPhotos()}}
 async function resizeImage(file){if(!file.type.startsWith('image/'))throw Error('Bitte nur Bilder auswählen.');try{const url=URL.createObjectURL(file);let img=new Image();img.src=url;try{await img.decode()}finally{URL.revokeObjectURL(url)}const scale=Math.min(1,1600/Math.max(img.naturalWidth,img.naturalHeight));const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));const ctx=canvas.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.84));if(!blob)throw Error('Bild konnte nicht verarbeitet werden.');return new File([blob],'foto.jpg',{type:'image/jpeg'})}catch{if(['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(file.type)&&file.size<=6*1024*1024)return file;throw Error('Dieses Bildformat konnte nicht verarbeitet werden.')}}
 async function save(e){
  e.preventDefault();if(saving)return;if(editMode==='review'&&editorLegacy&&!$('keepLegacy').checked&&!confirm('Die bisherige Bewertung wird archiviert. Möchtest du sie durch deine neue Bewertung ersetzen?'))return;saving=true;$('saveRestaurant').disabled=true;$('saveRestaurant').textContent='Speichert …';
@@ -266,12 +315,12 @@ function barRows(r){
 }
 function reviewCard(rv){
  const sc=originalScore(rv);
- return '<article class="review-box"><div class="review-head"><div><div class="review-author"><img src="'+esc(Popps.avatarUrl(rv.avatarKey))+'" alt=""><h3>'+esc(rv.displayName)+(rv.mine?' <span class="tag" style="font-size:11px">Du</span>':'')+'</h3></div><div class="review-summary">'+(rv.visit?'<span>'+esc(dateFmt(rv.visit))+'</span>':'')+(rv.price?'<span>'+'€'.repeat(rv.price)+'</span>':'')+'</div></div><span class="review-score">'+(sc===null?'—':scoreText(sc)+(legacy(rv)?'/100':'/40'))+'</span></div>'+(sc===null?'':(legacy(rv)?'<p class="notice">Bisheriges Bewertungssystem (100 Punkte)</p>':'')+barRows(rv))+(rv.legacy_score?.scored&&legacy(rv.legacy_score)?'<details style="margin-top:10px"><summary class="notice">Archivierte Bewertung: '+scoreText(originalScore(rv.legacy_score))+'/100</summary>'+barRows(rv.legacy_score)+'</details>':'')+(rv.dish?'<p class="detail-note"><strong>Lieblingsgericht:</strong> '+esc(rv.dish)+'</p>':'')+(rv.notes?'<p class="detail-note">'+esc(rv.notes)+'</p>':'')+(rv.photos.length?'<div class="review-photos">'+rv.photos.map(p=>'<img alt="Foto von '+esc(rv.displayName)+'" src="'+esc(photoUrl(p))+'">').join('')+'</div>':'')+(rv.mine?'<div class="review-actions"><button class="secondary" data-action="ownReview">Bearbeiten</button><button class="danger" data-action="deleteReview">Bewertung löschen</button></div>':'')+'</article>';
+ return '<article class="review-box"><div class="review-head"><div><div class="review-author">'+photoMarkup(rv.avatarKey,{kind:'profile-photos'})+'<h3>'+esc(rv.displayName)+(rv.mine?' <span class="tag" style="font-size:11px">Du</span>':'')+'</h3></div><div class="review-summary">'+(rv.visit?'<span>'+esc(dateFmt(rv.visit))+'</span>':'')+(rv.price?'<span>'+'€'.repeat(rv.price)+'</span>':'')+'</div></div><span class="review-score">'+(sc===null?'—':scoreText(sc)+(legacy(rv)?'/100':'/40'))+'</span></div>'+(sc===null?'':(legacy(rv)?'<p class="notice">Bisheriges Bewertungssystem (100 Punkte)</p>':'')+barRows(rv))+(rv.legacy_score?.scored&&legacy(rv.legacy_score)?'<details style="margin-top:10px"><summary class="notice">Archivierte Bewertung: '+scoreText(originalScore(rv.legacy_score))+'/100</summary>'+barRows(rv.legacy_score)+'</details>':'')+(rv.dish?'<p class="detail-note"><strong>Lieblingsgericht:</strong> '+esc(rv.dish)+'</p>':'')+(rv.notes?'<p class="detail-note">'+esc(rv.notes)+'</p>':'')+(rv.photos.length?'<div class="review-photos">'+rv.photos.map(p=>photoMarkup(p,{alt:'Foto von '+rv.displayName})).join('')+'</div>':'')+(rv.mine?'<div class="review-actions"><button class="secondary" data-action="ownReview">Bearbeiten</button><button class="danger" data-action="deleteReview">Bewertung löschen</button></div>':'')+'</article>';
 }
 function detail(r){
  if(!r)return;detailId=r.id;$('detailTitle').textContent=r.name;
  const imgs=r.photos||[], sc=score(r);
- $('detailBody').innerHTML=(imgs.length?'<img class="detail-photo" id="heroPhoto" src="'+esc(photoUrl(imgs[0]))+'" alt="'+esc(r.name)+'"><div class="detail-photos">'+imgs.map((p,i)=>'<button data-photo="'+i+'" aria-label="Foto '+(i+1)+' anzeigen"><img src="'+esc(photoUrl(p))+'" alt=""></button>').join('')+'</div>':'')
+ $('detailBody').innerHTML=(imgs.length?photoMarkup(imgs[0],{id:'heroPhoto',className:'detail-photo',preview:false,alt:r.name})+'<div class="detail-photos">'+imgs.map((p,i)=>'<button data-photo="'+i+'" aria-label="Foto '+(i+1)+' anzeigen">'+photoMarkup(p)+'</button>').join('')+'</div>':'')
  +'<div class="detail-meta"><span class="tag">'+esc(r.cuisine)+'</span>'+(r.price?'<span class="tag">'+'€'.repeat(r.price)+'</span>':'')+'</div>'
  +'<p class="notice">Eingetragen von '+esc(r.createdBy)+'</p>'
  +'<div class="detail-addr">'+(r.address?esc(r.address):'Kein Standort hinterlegt')+(located(r)?'<p><a target="_blank" rel="noopener" href="https://maps.apple.com/?ll='+r.lat+','+r.lng+'&q='+encodeURIComponent(r.name)+'">In Apple Karten öffnen</a></p>':'')+'</div>'
@@ -298,9 +347,9 @@ $('editRestaurant').onclick=()=>{const r=records.find(x=>x.id===detailId);closeD
 $('reviewRestaurant').onclick=()=>{const r=records.find(x=>x.id===detailId);closeDetail();openEditor(r,'review')};
 $('search').oninput=e=>{query=e.target.value.trim();render()};$('cuisineFilter').onchange=e=>{filter=e.target.value;render();if(view==='map')mainMap.fit()};$('sort').onchange=e=>{sort=e.target.value;render()};$('fitMap').onclick=()=>mainMap?.fit();
 $('cuisineOptions').innerHTML=cuisines.map(x=>'<option value="'+esc(x)+'">').join('');$('searchIcon').innerHTML=icon('search',19);document.querySelectorAll('.new').forEach(b=>b.innerHTML=icon('plus',19)+' Restaurant hinzufügen');document.querySelectorAll('.iconbtn').forEach(b=>b.innerHTML=icon('x'));
-document.addEventListener('click',e=>{const b=e.target.closest('[data-action],[data-view],[data-filter],[data-favorite],[data-detail],[data-remove-existing],[data-remove-new],[data-photo]');if(!b)return;if(b.dataset.favorite){e.stopPropagation();favorite(b.dataset.favorite);return}if(b.dataset.action){const a=b.dataset.action;if(a==='account')openAccount();else if(a==='closeAccount')closeAccount();else if(a==='signOut')signOut();else if(a==='add')openEditor();else if(a==='closeEditor')closeEditor();else if(a==='closeDetail')closeDetail();else if(a==='retry')load();else if(a==='ownReview'){const r=records.find(x=>x.id===detailId);closeDetail();openEditor(r,'review')}else if(a==='deleteReview')deleteReview();else if(a==='deleteRestaurant')deleteRestaurant();else if(a==='reset'){filter='all';query='';$('search').value='';render()}return}if(b.dataset.view){changeView(b.dataset.view);return}if(b.dataset.filter){filter=b.dataset.filter;render();if(view==='map')mainMap.fit();return}if(b.dataset.removeExisting!==undefined){existingPhotos.splice(Number(b.dataset.removeExisting),1);renderPhotos();return}if(b.dataset.removeNew!==undefined){const p=newPhotos.splice(Number(b.dataset.removeNew),1)[0];if(p)URL.revokeObjectURL(p.url);renderPhotos();return}if(b.dataset.photo!==undefined){const r=records.find(x=>x.id===detailId);$('heroPhoto').src=photoUrl(r.photos[Number(b.dataset.photo)]);return}if(b.dataset.detail){detail(records.find(r=>r.id===b.dataset.detail))}});
+document.addEventListener('click',e=>{const b=e.target.closest('[data-action],[data-view],[data-filter],[data-favorite],[data-detail],[data-remove-existing],[data-remove-new],[data-photo]');if(!b)return;if(b.dataset.favorite){e.stopPropagation();favorite(b.dataset.favorite);return}if(b.dataset.action){const a=b.dataset.action;if(a==='account')openAccount();else if(a==='closeAccount')closeAccount();else if(a==='signOut')signOut();else if(a==='add')openEditor();else if(a==='closeEditor')closeEditor();else if(a==='closeDetail')closeDetail();else if(a==='retry')load();else if(a==='ownReview'){const r=records.find(x=>x.id===detailId);closeDetail();openEditor(r,'review')}else if(a==='deleteReview')deleteReview();else if(a==='deleteRestaurant')deleteRestaurant();else if(a==='reset'){filter='all';query='';$('search').value='';render()}return}if(b.dataset.view){changeView(b.dataset.view);return}if(b.dataset.filter){filter=b.dataset.filter;render();if(view==='map')mainMap.fit();return}if(b.dataset.removeExisting!==undefined){existingPhotos.splice(Number(b.dataset.removeExisting),1);renderPhotos();return}if(b.dataset.removeNew!==undefined){const p=newPhotos.splice(Number(b.dataset.removeNew),1)[0];if(p)URL.revokeObjectURL(p.url);renderPhotos();return}if(b.dataset.photo!==undefined){const r=records.find(x=>x.id===detailId);setLazyPhoto($('heroPhoto'),r?.photos[Number(b.dataset.photo)],'restaurant-photos',false);return}if(b.dataset.detail){detail(records.find(r=>r.id===b.dataset.detail))}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('accountOverlay').classList.contains('open'))closeAccount();else if($('editorOverlay').classList.contains('open'))closeEditor();else closeDetail()}if((e.key==='Enter'||e.key===' ')&&e.target.matches('.restaurant-card')){e.preventDefault();detail(records.find(r=>r.id===e.target.dataset.detail))}});
 render();document.addEventListener('visibilitychange',()=>{if(!document.hidden&&$('authScreen').classList.contains('hidden')&&!$('editorOverlay').classList.contains('open')&&!$('detailOverlay').classList.contains('open')&&!$('accountOverlay').classList.contains('open'))load()});
 </script>
-<script src="./accounts.js?v=pilzi"></script>
+<script src="./accounts.js?v=pi2"></script>
 </body></html>

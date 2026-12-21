@@ -2,7 +2,39 @@
 (function(){
  'use strict';
  const cfg=window.POPPS_CONFIG||{};
- const photoLinks=new Map(),avatarLinks=new Map();
+ // Only temporary per-page caches. Never persist private image URLs or bytes to disk.
+ const linkCache=new Map(),imageCache=new Map(),inflightImages=new Map(),linkQueue=new Map(),pendingLinks=new Map(),downloadQueue=[];
+ let imageGeneration=0,linkTimer=null,imageBytes=0,downloads=0;
+ const CACHE_LIMIT=18*1024*1024,CACHE_ITEMS=72,IMAGE_TTL=5*60*1000;
+ const cacheKey=(bucket,key)=>bucket+'\n'+key;
+ // Original keys are UUIDv4; UUID version 8 is reserved for the associated JPEG thumbnail.
+ // Older servers validate this path shape already, so no Pi reinstall or database change is needed.
+ function thumbnailKey(key){
+  return typeof key==='string'&&/^[0-9a-f-]{36}\/[0-9a-f-]{36}\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp|gif|heic|heif)$/.test(key)
+    ?key.replace(/(\/[0-9a-f]{8}-[0-9a-f]{4}-)4([0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12})\.[a-z]+$/,(_,prefix,suffix)=>prefix+'8'+suffix+'.jpg')
+    :null;
+ }
+ function forgetImage(id){const c=imageCache.get(id);if(c){URL.revokeObjectURL(c.url);imageBytes-=c.size;imageCache.delete(id)}}
+ function clearImages(){
+  imageGeneration++;clearTimeout(linkTimer);linkTimer=null;
+  for(const item of pendingLinks.values())item.resolve(null);linkQueue.clear();pendingLinks.clear();
+  for(const item of downloadQueue.splice(0))item.resolve(null);
+  for(const id of imageCache.keys())forgetImage(id);
+  inflightImages.clear();linkCache.clear();
+ }
+ // Generate a separate small JPEG from an already resized original; failure never prevents upload.
+ async function makeThumbnail(file){
+  if(typeof document==='undefined'||typeof Image==='undefined')return null;
+  let url;
+  try{
+   url=URL.createObjectURL(file);const img=new Image();img.src=url;await img.decode();
+   const scale=Math.min(1,640/Math.max(img.naturalWidth,img.naturalHeight));
+   const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+   const ctx=canvas.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);
+   const preview=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.72));
+   return preview&&preview.size>0&&preview.size<file.size?preview:null;
+  }catch{return null}finally{if(url)URL.revokeObjectURL(url)}
+ }
  let client=null,currentUser=null,currentProfile=null;
  const isPublicKey=key=>{
   if(typeof key!=='string')return false;
@@ -37,7 +69,7 @@
  const comparableScore=rv=>rv.scored?(isLegacy(rv)?sum(rv)*.4:isCurrent(rv)?sum(rv):null):null;
  const rpc=async(name,args={})=>check(await client.rpc(name,args));
  const table=async(name,fields,order)=>{const all=[];for(let i=0;;i+=500){let q=client.from(name).select(fields).order(order||'id',{ascending:true}).range(i,i+499);const rows=check(await q);all.push(...rows);if(rows.length<500)return all}};
- async function signLinks(bucket,keys,map){
+ async function signLinks(bucket,keys,map,piOnly=new Set()){
   const unique=[...new Set(keys.filter(Boolean))];
   for(let i=0;i<unique.length;i+=75){
    const batch=unique.slice(i,i+75);let remaining=batch;
@@ -51,19 +83,86 @@
      remaining=batch.filter(key=>!seen.has(key));
     }catch{} // Old originals stay available from Supabase if the Pi is offline.
    }
+   remaining=remaining.filter(key=>!piOnly.has(key));
    if(!remaining.length)continue;
    const result=await client.storage.from(bucket).createSignedUrls(remaining,900);
    if(result.error)continue;
    for(const item of result.data||[])if(item.signedUrl)map.set(item.path,item.signedUrl);
   }
  }
+ // Collect links for images entering the viewport in one burst. No list-wide prefetch.
+ function requestLink(bucket,key,piOnly=false){
+  if(!key||!currentUser||!currentProfile?.active)return Promise.resolve(null);
+  const id=cacheKey(bucket,key),old=linkCache.get(id);
+  if(old&&old.until>Date.now())return Promise.resolve(old.url);
+  linkCache.delete(id);if(pendingLinks.has(id))return pendingLinks.get(id).promise;
+  let resolve;const promise=new Promise(r=>resolve=r),item={bucket,key,piOnly,resolve,promise};linkQueue.set(id,item);pendingLinks.set(id,item);
+  if(linkTimer===null)linkTimer=setTimeout(flushLinks,18);return promise;
+ }
+ async function flushLinks(){
+  linkTimer=null;const generation=imageGeneration,work=[...linkQueue.values()];linkQueue.clear();
+  await Promise.all(['restaurant-photos','profile-photos'].map(async bucket=>{
+   const group=work.filter(x=>x.bucket===bucket);if(!group.length)return;
+   const map=new Map();
+   try{await signLinks(bucket,group.map(x=>x.key),map,new Set(group.filter(x=>x.piOnly).map(x=>x.key)))}catch{}
+   for(const item of group){
+    const url=generation===imageGeneration?map.get(item.key)||null:null;
+    if(generation===imageGeneration){
+     const id=cacheKey(bucket,item.key);linkCache.set(id,{url,until:Date.now()+(url?8*60*1000:30*1000)});
+    }
+    const id=cacheKey(bucket,item.key);if(pendingLinks.get(id)===item)pendingLinks.delete(id);item.resolve(url);
+   }
+   while(linkCache.size>1200)linkCache.delete(linkCache.keys().next().value);
+  }));
+ }
+ function cachedImage(id){const c=imageCache.get(id);if(!c)return null;if(c.until<=Date.now()){forgetImage(id);return null}imageCache.delete(id);imageCache.set(id,c);return c.url}
+ function downloadImage(bucket,key,url,generation){
+  if(!url||generation!==imageGeneration)return Promise.resolve(null);
+  const id=cacheKey(bucket,key),cached=cachedImage(id);if(cached)return Promise.resolve(cached);
+  if(inflightImages.has(id))return inflightImages.get(id);
+  const work=new Promise(resolve=>downloadQueue.push({id,url,generation,resolve}));
+  inflightImages.set(id,work);work.finally(()=>{if(inflightImages.get(id)===work)inflightImages.delete(id)});pumpDownloads();return work;
+ }
+ function pumpDownloads(){
+  while(downloads<4&&downloadQueue.length){
+   const item=downloadQueue.shift();if(item.generation!==imageGeneration){item.resolve(null);continue}
+   downloads++;(async()=>{
+    let result=null;
+    try{
+     const res=await fetch(item.url,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(20000)});
+     if(!res.ok)throw Error('Bild konnte nicht geladen werden.');
+     const blob=await res.blob();
+     if(!blob.size||!blob.type.startsWith('image/')||blob.size>6*1024*1024)throw Error('Ungültiges Bild.');
+     if(item.generation!==imageGeneration)return;
+     // Keep only a bounded in-memory cache during the current authenticated page session.
+     result=URL.createObjectURL(blob);
+     imageCache.set(item.id,{url:result,size:blob.size,until:Date.now()+IMAGE_TTL});imageBytes+=blob.size;
+     while(imageBytes>CACHE_LIMIT||imageCache.size>CACHE_ITEMS)forgetImage(imageCache.keys().next().value);
+    }catch{if(item.generation===imageGeneration)result=item.url} // e.g. older browser/CORS: use the protected link directly.
+    finally{item.resolve(item.generation===imageGeneration?result:null);downloads--;pumpDownloads()}
+   })();
+  }
+ }
+ async function getImage(bucket,key,preview=false){
+  if(!key||!currentUser||!currentProfile?.active)return null;
+  const generation=imageGeneration,thumb=preview&&bucket==='restaurant-photos'&&photoApi?thumbnailKey(key):null;
+  if(thumb){
+   const cached=cachedImage(cacheKey(bucket,thumb));if(cached)return cached;
+   // Request the two candidate links together; do not download the full image if the preview exists.
+   const [small,full]=await Promise.all([requestLink(bucket,thumb,true),requestLink(bucket,key)]);
+   if(generation!==imageGeneration)return null;
+   if(small)return downloadImage(bucket,thumb,small,generation);
+   return downloadImage(bucket,key,full,generation);
+  }
+  const cached=cachedImage(cacheKey(bucket,key));if(cached)return cached;
+  const url=await requestLink(bucket,key);return downloadImage(bucket,key,url,generation);
+ }
  async function profile(){
   if(!ready)throw Error('Bitte zuerst Supabase in docs/config.js konfigurieren.');
-  const result=await client.auth.getUser();if(result.error||!result.data.user){currentUser=currentProfile=null;return null}
-  currentUser=result.data.user;
+  const result=await client.auth.getUser();if(result.error||!result.data.user){clearImages();currentUser=currentProfile=null;return null}
+  if(currentUser?.id!==result.data.user.id)clearImages();currentUser=result.data.user;
   currentProfile=check(await client.from('profiles').select('id,display_name,avatar_key,role,active').eq('id',currentUser.id).maybeSingle());
-  if(!currentProfile||!currentProfile.active)throw Error('Dein Konto hat keinen aktiven Zugang.');
-  if(currentProfile.avatar_key)await signLinks('profile-photos',[currentProfile.avatar_key],avatarLinks);
+  if(!currentProfile||!currentProfile.active){clearImages();throw Error('Dein Konto hat keinen aktiven Zugang.')}
   return currentProfile;
  }
  function aggregate(rows,reviewRows,favorites,profiles,uid){
@@ -93,7 +192,6 @@
   if(!await profile())throw Error('Bitte anmelden.');
   const [rows,reviews,fac,profiles]=await Promise.all([table('restaurants','id,creator_id,data,updated_at','id'),table('reviews','restaurant_id,user_id,data,updated_at','restaurant_id'),table('favorites','restaurant_id','restaurant_id'),table('profiles','id,display_name,avatar_key,active,role','id')]);
   cached=aggregate(rows,reviews,fac,profiles,currentUser.id);
-  await Promise.all([signLinks('restaurant-photos',cached.flatMap(r=>r.photos),photoLinks),signLinks('profile-photos',profiles.map(r=>r.avatar_key),avatarLinks)]);
   return {user:{name:currentProfile.display_name},restaurants:cached};
  }
  const ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif','image/heic':'heic','image/heif':'heif'};
@@ -105,15 +203,25 @@
    const path=currentUser.id+'/'+id+'/'+crypto.randomUUID()+'.'+ext[f.type];
    await uploadPhoto('restaurant-photos',path,f);
    uploaded.push(path);
+   if(photoApi){
+    const thumb=thumbnailKey(path),preview=thumb?await makeThumbnail(f):null;
+    if(preview)try{await uploadPhoto('restaurant-photos',thumb,preview)}catch{} // Original already saved; preview is optional.
+   }
   }
   return {...raw,photos:[...keep,...uploaded]};
  }
  async function remove(bucket,keys){
   if(!keys.length)return;
   // Called only for explicit removals or uncommitted uploads; the migration itself never deletes originals.
-  if(photoApi)for(const key of keys){try{await piRequest(fileRoute(bucket,key),{method:'DELETE'})}catch{}}
+  if(photoApi)for(const key of keys){
+   const thumb=bucket==='restaurant-photos'?thumbnailKey(key):null;
+   for(const path of [key,thumb].filter(Boolean)){
+    try{await piRequest(fileRoute(bucket,path),{method:'DELETE'})}catch{}
+    const id=cacheKey(bucket,path);forgetImage(id);linkCache.delete(id);
+   }
+  }
   try{await client.storage.from(bucket).remove(keys)}catch{}
-  for(const key of keys){(bucket==='profile-photos'?avatarLinks:photoLinks).delete(key)}
+  for(const key of keys){const id=cacheKey(bucket,key);forgetImage(id);linkCache.delete(id)}
  }
  async function api(url,options={}){
   if(url==='/api/restaurants')return list();
@@ -162,11 +270,10 @@
  }
  window.Popps={ready,client,baseUrl,profile,api,rpc,aggregate,saveProfile,isLegacy,comparableScore,
   members:()=>table('profiles','id,display_name,avatar_key,role,active,created_at','id'),
-  photoUrl:key=>photoLinks.get(key)||'assets/icon.svg?v=pilzi',
-  avatarUrl:key=>avatarLinks.get(key)||'assets/icon.svg?v=pilzi',
+  getImage,clearImages,
   async signUp(email,password,name,code){return check(await client.auth.signUp({email,password,options:{data:{display_name:name,invite_code:code.trim().toLowerCase()},emailRedirectTo:baseUrl()}}))},
   async signIn(email,password){return check(await client.auth.signInWithPassword({email,password}))},
-  async signOut(){await client.auth.signOut();currentUser=currentProfile=null;photoLinks.clear();avatarLinks.clear();cached=[]},
+  async signOut(){clearImages();currentUser=currentProfile=null;cached=[];await client.auth.signOut()},
   async reset(email){check(await client.auth.resetPasswordForEmail(email,{redirectTo:baseUrl()}))},
   async newPassword(password){check(await client.auth.updateUser({password}))}
  };

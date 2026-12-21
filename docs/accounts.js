@@ -30,14 +30,14 @@ async function enterApp(){
  if(!p){showAuth(inviteCode?'signup':'login');return}
  accountProfile=p;appInert(false);$('authScreen').classList.add('hidden');document.body.style.overflow='';
  $('accountName').textContent=p.display_name;$('mobileAccount').textContent=p.display_name;
- $('accountAvatar').src=Popps.avatarUrl(p.avatar_key);$('mobileAvatar').src=Popps.avatarUrl(p.avatar_key);
+ for(const id of ['accountAvatar','mobileAvatar'])setLazyPhoto($(id),p.avatar_key,'profile-photos');
  await load();
 }
 async function initAccount(){
  if(!Popps.ready){showAuth('setup');return}
  Popps.client.auth.onAuthStateChange((event)=>{
   if(event==='PASSWORD_RECOVERY'){recovery=true;setTimeout(()=>showAuth('newPassword'),0)}
-  if(event==='SIGNED_OUT'){setTimeout(()=>{records=[];accountProfile=null;render();showAuth('login')},0)}
+  if(event==='SIGNED_OUT'){setTimeout(()=>{Popps.clearImages();clearVisiblePhotos();records=[];accountProfile=null;render();showAuth('login')},0)}
  });
  try{
   if(recovery){showAuth('newPassword');return}
@@ -64,14 +64,14 @@ $('authForm').onsubmit=async e=>{
 async function signOut(){
  closeAccount();closeDetail();closeEditor();
  try{if(Popps.ready)await Popps.signOut()}catch{}
- records=[];accountProfile=null;myName='';render();showAuth('login');
+ clearVisiblePhotos();records=[];accountProfile=null;myName='';render();showAuth('login');
 }
 function closeAccount(){$('accountOverlay').classList.remove('open');document.body.style.overflow=$('authScreen').classList.contains('hidden')?'':'hidden';if(avatarObjectUrl)URL.revokeObjectURL(avatarObjectUrl);avatarObjectUrl=null;avatarFile=null}
 async function openAccount(){
  try{
   accountProfile=await Popps.profile();if(!accountProfile){showAuth('login');return}
   avatarFile=null;avatarRemoval=false;$('avatarInput').value='';
-  $('profileName').value=accountProfile.display_name;$('profilePreview').src=Popps.avatarUrl(accountProfile.avatar_key);
+  $('profileName').value=accountProfile.display_name;setLazyPhoto($('profilePreview'),accountProfile.avatar_key,'profile-photos');
   $('accountOverlay').classList.add('open');document.body.style.overflow='hidden';$('accountBody').scrollTop=0;
   $('adminSection').classList.toggle('hidden',accountProfile.role!=='admin');
   $('inviteResult').classList.add('hidden');$('inviteLink').value='';
@@ -86,16 +86,16 @@ $('avatarInput').onchange=async()=>{
   const canvas=document.createElement('canvas'),s=Math.min(img.naturalWidth,img.naturalHeight);canvas.width=canvas.height=512;
   const ctx=canvas.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,512,512);ctx.drawImage(img,(img.naturalWidth-s)/2,(img.naturalHeight-s)/2,s,s,0,0,512,512);
   avatarFile=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.84));if(!avatarFile)throw Error('Bild konnte nicht verarbeitet werden.');
-  avatarRemoval=false;if(avatarObjectUrl)URL.revokeObjectURL(avatarObjectUrl);avatarObjectUrl=URL.createObjectURL(avatarFile);$('profilePreview').src=avatarObjectUrl;
+  avatarRemoval=false;if(avatarObjectUrl)URL.revokeObjectURL(avatarObjectUrl);avatarObjectUrl=URL.createObjectURL(avatarFile);cancelLazyPhoto($('profilePreview'));$('profilePreview').src=avatarObjectUrl;
  }catch(e){toast(e.message)}
 };
-$('removeAvatar').onclick=()=>{avatarFile=null;avatarRemoval=true;$('avatarInput').value='';$('profilePreview').src='./assets/icon.svg?v=pilzi'};
+$('removeAvatar').onclick=()=>{avatarFile=null;avatarRemoval=true;$('avatarInput').value='';cancelLazyPhoto($('profilePreview'));$('profilePreview').src=PHOTO_PLACEHOLDER};
 $('profileForm').onsubmit=async e=>{
  e.preventDefault();const b=$('saveProfile');b.disabled=true;
  try{
   accountProfile=await Popps.saveProfile($('profileName').value,avatarFile,avatarRemoval);
   $('accountName').textContent=accountProfile.display_name;$('mobileAccount').textContent=accountProfile.display_name;
-  for(const id of ['accountAvatar','mobileAvatar','profilePreview'])$(id).src=Popps.avatarUrl(accountProfile.avatar_key);
+  for(const id of ['accountAvatar','mobileAvatar','profilePreview'])setLazyPhoto($(id),accountProfile.avatar_key,'profile-photos');
   avatarFile=null;avatarRemoval=false;$('avatarInput').value='';if(avatarObjectUrl)URL.revokeObjectURL(avatarObjectUrl);avatarObjectUrl=null;
   await load();toast('Profil gespeichert');
  }catch(e){toast(e.message)}finally{b.disabled=false}
