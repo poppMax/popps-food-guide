@@ -130,8 +130,8 @@
  }
  window.Popps={ready,client,baseUrl,profile,api,rpc,aggregate,saveProfile,isLegacy,comparableScore,
   members:()=>table('profiles','id,display_name,avatar_key,role,active,created_at','id'),
-  photoUrl:key=>photoLinks.get(key)||'assets/icon.svg',
-  avatarUrl:key=>avatarLinks.get(key)||'assets/icon.svg',
+  photoUrl:key=>photoLinks.get(key)||'assets/icon.svg?v=pilzi',
+  avatarUrl:key=>avatarLinks.get(key)||'assets/icon.svg?v=pilzi',
   async signUp(email,password,name,code){return check(await client.auth.signUp({email,password,options:{data:{display_name:name,invite_code:code.trim().toLowerCase()},emailRedirectTo:baseUrl()}}))},
   async signIn(email,password){return check(await client.auth.signInWithPassword({email,password}))},
   async signOut(){await client.auth.signOut();currentUser=currentProfile=null;photoLinks.clear();avatarLinks.clear();cached=[]},

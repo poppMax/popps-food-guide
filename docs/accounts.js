@@ -89,7 +89,7 @@ $('avatarInput').onchange=async()=>{
   avatarRemoval=false;if(avatarObjectUrl)URL.revokeObjectURL(avatarObjectUrl);avatarObjectUrl=URL.createObjectURL(avatarFile);$('profilePreview').src=avatarObjectUrl;
  }catch(e){toast(e.message)}
 };
-$('removeAvatar').onclick=()=>{avatarFile=null;avatarRemoval=true;$('avatarInput').value='';$('profilePreview').src='./assets/icon.svg'};
+$('removeAvatar').onclick=()=>{avatarFile=null;avatarRemoval=true;$('avatarInput').value='';$('profilePreview').src='./assets/icon.svg?v=pilzi'};
 $('profileForm').onsubmit=async e=>{
  e.preventDefault();const b=$('saveProfile');b.disabled=true;
  try{
@@ -119,7 +119,7 @@ $('inviteForm').onsubmit=async e=>{
  }catch(e){toast(e.message)}finally{b.disabled=false}
 };
 $('copyInvite').onclick=async()=>{try{await navigator.clipboard.writeText($('inviteLink').value);toast('Einladungslink kopiert')}catch{$('inviteLink').select();toast('Link markieren und kopieren')}};
-$('shareInvite').onclick=async()=>{if(navigator.share){try{await navigator.share({title:'Einladung zum Popps Food Guide',url:$('inviteLink').value})}catch{}}else $('copyInvite').click()};
+$('shareInvite').onclick=async()=>{if(navigator.share){try{await navigator.share({title:'Einladung zu PILZI',url:$('inviteLink').value})}catch{}}else $('copyInvite').click()};
 $('adminSection').onclick=async e=>{
  const b=e.target.closest('[data-member],[data-revoke]');if(!b)return;
  b.disabled=true;try{
