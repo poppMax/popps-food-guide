@@ -129,3 +129,80 @@ $('adminSection').onclick=async e=>{
  }catch(e){toast(e.message)}finally{b.disabled=false}
 };
 initAccount();
+
+// Private, session-bound JSON import. The list itself never becomes part of GitHub Pages.
+(()=>{
+ const get=id=>document.getElementById(id);
+ const ui={file:get('importFile'),input:get('importText'),preview:get('importPreview'),confirm:get('importConfirm'),status:get('importStatus'),details:get('importDetails')};
+ if(!ui.file)return;
+ let pending=null,busy=false;
+ const norm=s=>String(s||'').toLowerCase().replace(/ß/g,'ss').normalize('NFKD').replace(/\p{M}/gu,'').replace(/[^a-z0-9]/g,'');
+ const key=r=>norm(r.name);
+ function reset(){pending=null;ui.confirm.disabled=true;ui.details.replaceChildren();ui.status.textContent='';}
+ function report(message){ui.status.textContent=message;}
+ function detail(lines){ui.details.replaceChildren(...lines.map(line=>{const p=document.createElement('p');p.className='notice';p.textContent=line;return p}));}
+ function validate(raw){
+  const list=JSON.parse(raw);
+  if(!Array.isArray(list)||!list.length||list.length>500)throw Error('Bitte eine JSON-Liste mit 1–500 Restaurants auswählen.');
+  return list.map((r,i)=>{
+   const fail=()=>{throw Error('Ungültiger Eintrag in Zeile '+(i+1)+'.')};
+   if(!r||typeof r.name!=='string'||typeof r.address!=='string'||typeof r.cuisine!=='string')fail();
+   const name=r.name.trim(),address=r.address.trim(),cuisine=r.cuisine.trim();
+   if(!name||!address||!cuisine||name.length>150||address.length>350||cuisine.length>100)fail();
+   const lat=r.lat??null,lng=r.lng??null,price=r.price??0;
+   if((lat===null)!==(lng===null)||lat!==null&&(!Number.isFinite(lat)||Math.abs(lat)>85||!Number.isFinite(lng)||Math.abs(lng)>180)||!Number.isInteger(price)||price<0||price>4)fail();
+   return {name,address,cuisine,lat,lng,price};
+  });
+ }
+ async function admin(){const p=await Popps.profile();if(!p||p.role!=='admin'||!p.active)throw Error('Nur aktive Administratoren dürfen diese Importfunktion verwenden.');return p;}
+ async function partition(list){
+  await admin();
+  const current=(await Popps.api('/api/restaurants')).restaurants;
+  const seen=new Set(current.map(key)),fresh=[],dups=[];
+  // Conservative name-based check; never overwrite another user's existing restaurant.
+  for(const r of list){const k=key(r);if(!k||seen.has(k)){dups.push(r);continue}seen.add(k);fresh.push(r)}
+  return {fresh,dups};
+ }
+ async function uuid(r){
+  const bytes=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('pilzi-import-v1:'+key(r)+'|'+norm(r.address))));
+  const a=bytes.slice(0,16);a[6]=(a[6]&15)|0x50;a[8]=(a[8]&63)|0x80;
+  const h=Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');
+  return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);
+ }
+ ui.input.addEventListener('input',reset);
+ ui.file.addEventListener('change',async()=>{
+  reset();const f=ui.file.files?.[0];if(!f)return;
+  try{if(f.size>1000000)throw Error('Datei ist zu groß.');ui.input.value=await f.text();report('Datei geladen. Bitte Vorschau prüfen.')}catch(e){report(e.message)}
+ });
+ ui.preview.onclick=async()=>{
+  if(busy)return;reset();ui.preview.disabled=true;
+  try{
+   const list=validate(ui.input.value);const {fresh,dups}=await partition(list);
+   pending=list;ui.confirm.disabled=!fresh.length;
+   report(fresh.length+' neue Restaurants · '+dups.length+' bereits vorhanden / doppelt · '+fresh.filter(r=>!r.price).length+' ohne Preisniveau.');
+   detail([...dups.map(r=>'Übersprungen: '+r.name),...fresh.map(r=>'Neu: '+r.name+' – '+r.address)]);
+  }catch(e){report(e.message)}finally{ui.preview.disabled=false;}
+ };
+ ui.confirm.onclick=async()=>{
+  if(busy||!pending)return;
+  busy=true;ui.confirm.disabled=ui.preview.disabled=ui.input.disabled=ui.file.disabled=true;
+  const failures=[];let added=0,skipped=0;
+  try{
+   const {fresh,dups}=await partition(pending);skipped=dups.length;
+   for(const r of fresh){
+    report('Import läuft: '+(added+failures.length)+' / '+fresh.length+' · '+skipped+' übersprungen.');
+    try{
+     if(!accountProfile||accountProfile.role!=='admin')throw Error('Anmeldung beendet.');
+     const {price,...data}=r;
+     await Popps.rpc('create_restaurant',{p_id:await uuid(r),p_data:data,
+      p_review:price?{rating:[0,0,0,0,0,0,0,0],scored:false,photos:[],price,visit:'',dish:'',notes:''}:null,p_favorite:false});
+     added++;
+    }catch(e){failures.push(r.name+': '+e.message)}
+   }
+   await load();
+   report(added+' hinzugefügt · '+skipped+' übersprungen · '+failures.length+' Fehler.');
+   detail(failures);
+  }catch(e){report('Import unterbrochen: '+added+' hinzugefügt. '+e.message)}
+  finally{pending=null;busy=false;ui.preview.disabled=ui.input.disabled=ui.file.disabled=false;ui.confirm.disabled=true;}
+ };
+})();
