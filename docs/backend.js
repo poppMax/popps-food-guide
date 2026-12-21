@@ -14,6 +14,22 @@
  if(ready)client=window.supabase.createClient(cfg.supabaseUrl,cfg.supabasePublishableKey,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
  const baseUrl=()=>new URL('./',window.location.href).href;
  const check=r=>{if(r.error)throw Error(r.error.message||'Anfrage fehlgeschlagen.');return r.data};
+ // The endpoint is explicitly configured after the Raspberry Pi is tested.
+ const photoApi=(()=>{try{const u=new URL(String(window.PILZI_PHOTO_API||''));return u.protocol==='https:'&&u.hostname.endsWith('.ts.net')&&!u.username&&!u.password&&!u.port&&u.pathname==='/'&&!u.search&&!u.hash?u.origin:''}catch{return ''}})();
+ async function piRequest(route,{method='GET',body,contentType}={}){
+  const session=check(await client.auth.getSession());
+  const token=session?.session?.access_token;if(!token)throw Error('Bitte neu anmelden.');
+  const headers={Authorization:'Bearer '+token};if(contentType)headers['Content-Type']=contentType;
+  let res;
+  try{res=await fetch(photoApi+route,{method,headers,body,redirect:'error',cache:'no-store',signal:AbortSignal.timeout(25000)})}catch{throw Error('Der Raspberry-Pi-Bildspeicher ist derzeit nicht erreichbar. Bitte später erneut versuchen.')}
+  const reply=await res.json().catch(()=>({}));if(!res.ok)throw Error(reply.error||'Bildspeicher-Anfrage fehlgeschlagen.');
+  return reply;
+ }
+ const fileRoute=(bucket,key)=>'/v1/file?'+new URLSearchParams({bucket,key});
+ async function uploadPhoto(bucket,key,file){
+  if(photoApi){await piRequest(fileRoute(bucket,key),{method:'PUT',body:file,contentType:file.type});return}
+  check(await client.storage.from(bucket).upload(key,file,{contentType:file.type,upsert:false}));
+ }
  const sum=rv=>(rv.rating||[]).reduce((a,b)=>a+Number(b||0),0);
  const isLegacy=rv=>Array.isArray(rv?.rating)&&rv.rating.length===5;
  const isCurrent=rv=>Array.isArray(rv?.rating)&&rv.rating.length===8;
@@ -24,7 +40,19 @@
  async function signLinks(bucket,keys,map){
   const unique=[...new Set(keys.filter(Boolean))];
   for(let i=0;i<unique.length;i+=75){
-   const result=await client.storage.from(bucket).createSignedUrls(unique.slice(i,i+75),900);
+   const batch=unique.slice(i,i+75);let remaining=batch;
+   if(photoApi){
+    try{
+     const reply=await piRequest('/v1/links',{method:'POST',contentType:'application/json',body:JSON.stringify({bucket,keys:batch})});
+     const seen=new Set();
+     for(const item of reply.links||[]){
+      if(batch.includes(item.path)&&typeof item.url==='string'&&item.url.startsWith('/v1/image?')){map.set(item.path,photoApi+item.url);seen.add(item.path)}
+     }
+     remaining=batch.filter(key=>!seen.has(key));
+    }catch{} // Old originals stay available from Supabase if the Pi is offline.
+   }
+   if(!remaining.length)continue;
+   const result=await client.storage.from(bucket).createSignedUrls(remaining,900);
    if(result.error)continue;
    for(const item of result.data||[])if(item.signedUrl)map.set(item.path,item.signedUrl);
   }
@@ -75,13 +103,17 @@
   if(keep.length+files.length>12||files.reduce((s,f)=>s+f.size,0)>24*1024*1024)throw Error('Maximal 12 Fotos bzw. 24 MB pro Upload.');
   for(const f of files){if(!ext[f.type]||f.size>6*1024*1024)throw Error('Nicht unterstütztes Bild oder größer als 6 MB.');
    const path=currentUser.id+'/'+id+'/'+crypto.randomUUID()+'.'+ext[f.type];
-   check(await client.storage.from('restaurant-photos').upload(path,f,{contentType:f.type,upsert:false}));
+   await uploadPhoto('restaurant-photos',path,f);
    uploaded.push(path);
   }
   return {...raw,photos:[...keep,...uploaded]};
  }
  async function remove(bucket,keys){
-  if(keys.length){try{await client.storage.from(bucket).remove(keys)}catch{}}
+  if(!keys.length)return;
+  // Called only for explicit removals or uncommitted uploads; the migration itself never deletes originals.
+  if(photoApi)for(const key of keys){try{await piRequest(fileRoute(bucket,key),{method:'DELETE'})}catch{}}
+  try{await client.storage.from(bucket).remove(keys)}catch{}
+  for(const key of keys){(bucket==='profile-photos'?avatarLinks:photoLinks).delete(key)}
  }
  async function api(url,options={}){
   if(url==='/api/restaurants')return list();
@@ -122,9 +154,9 @@
   const me=await profile(),old=me.avatar_key;let path=old;
   if(avatar){if(avatar.type!=='image/jpeg'||avatar.size>2097152)throw Error('Profilbild muss JPEG und kleiner als 2 MB sein.');
    path=currentUser.id+'/'+crypto.randomUUID()+'.jpg';
-   check(await client.storage.from('profile-photos').upload(path,avatar,{contentType:'image/jpeg',upsert:false}));
+   await uploadPhoto('profile-photos',path,avatar);
   }else if(removeAvatar)path=null;
-  try{await rpc('update_profile',{p_name:name,p_avatar:path})}catch(e){if(path&&path!==old)await remove('profile-photos',[path]);throw e}
+  try{await rpc('update_profile',{p_name:name,p_avatar:path})}catch(e){if(path&&path!==old){try{const latest=check(await client.from('profiles').select('avatar_key').eq('id',currentUser.id).maybeSingle());if(latest&&latest.avatar_key!==path)await remove('profile-photos',[path])}catch{}}throw e}
   if(old&&old!==path)await remove('profile-photos',[old]);
   return profile();
  }
